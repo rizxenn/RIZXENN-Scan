@@ -1,0 +1,272 @@
+package com.rizxenn.chessscan.core
+
+import kotlin.math.abs
+
+/** Posisi stabil yang siap dianalisis. [board] memakai koordinat kanonik: indeks 0 = a1, 7 = h1, 56 = a8. */
+class Position(
+    val fen: String,
+    val stm: Char,          // 'w' atau 'b'
+    val board: CharArray,
+    val myColor: Char,      // warna yang ada di bawah layar
+    val flipped: Boolean
+) {
+    /** Kotak kanonik (0..63) -> indeks sel layar (baris*8 + kolom). */
+    fun toScreen(sq: Int): Int = Tracker.canonToScreen(sq, flipped)
+}
+
+sealed class Feed {
+    object Unreadable : Feed()
+    object Unstable : Feed()
+    object NoChange : Feed()
+    class Changed(val position: Position) : Feed()
+}
+
+/**
+ * Melacak papan dari bacaan layar: menstabilkan bacaan, menentukan giliran dari selisih antar-posisi,
+ * menjaga hak rokade / en passant, dan membangun FEN yang valid.
+ */
+class Tracker {
+    var flipped = false
+        private set
+    private var orientationKnown = false
+
+    private var stable: CharArray? = null
+    private var pending: CharArray? = null
+    private var pendingCount = 0
+
+    private var stm = 'w'
+    private val castle = BooleanArray(4) // K Q k q
+    private var ep = -1
+    private var last: Position? = null
+
+    fun reset() {
+        stable = null
+        pending = null
+        pendingCount = 0
+        stm = 'w'
+        castle.fill(false)
+        ep = -1
+        last = null
+    }
+
+    /** Dipakai setelah kalibrasi (arah papan sudah pasti). */
+    fun setOrientation(flip: Boolean) {
+        flipped = flip
+        orientationKnown = true
+        reset()
+    }
+
+    fun toggleOrientation() {
+        flipped = !flipped
+        orientationKnown = true
+        reset()
+    }
+
+    fun current(): Position? = last
+
+    fun feed(screen: CharArray): Feed {
+        if (screen.any { it == 'x' }) return Feed.Unreadable
+        if (!orientationKnown) {
+            flipped = guessFlipped(screen)
+            orientationKnown = true
+        }
+        var canon = toCanon(screen, flipped)
+        val st = stable
+        if (st != null) {
+            val dA = diff(canon, st)
+            if (dA > 6) {
+                val alt = toCanon(screen, !flipped)
+                val dB = diff(alt, st)
+                if (dB < dA && dB <= 4) {
+                    flipped = !flipped
+                    canon = alt
+                }
+            }
+        }
+        if (!basicValid(canon)) return Feed.Unreadable
+        if (st != null && canon.contentEquals(st)) {
+            pending = null
+            pendingCount = 0
+            return Feed.NoChange
+        }
+        val pd = pending
+        if (pd != null && pd.contentEquals(canon)) pendingCount++ else {
+            pending = canon
+            pendingCount = 1
+        }
+        if (pendingCount < 2) return Feed.Unstable
+
+        // bacaan baru sudah stabil -> tentukan giliran
+        val my = if (flipped) 'b' else 'w'
+        var newStm: Char
+        var newEp = -1
+        val newCastle = castle.copyOf()
+        if (st == null || diff(canon, st) > 8) {
+            newStm = if (canon.contentEquals(START)) 'w' else my
+            val home = homeRights(canon)
+            for (i in 0 until 4) newCastle[i] = home[i]
+        } else {
+            val arrivals = ArrayList<Int>()
+            for (i in 0 until 64) if (canon[i] != ' ' && canon[i] != st[i]) arrivals.add(i)
+            var white = false
+            var black = false
+            for (i in arrivals) if (canon[i].isUpperCase()) white = true else black = true
+            newStm = stm
+            if (white && !black) newStm = 'b'
+            else if (black && !white) newStm = 'w'
+            if (arrivals.size == 1) {
+                val to = arrivals[0]
+                val p = canon[to]
+                if (p == 'P' && to in 24..31 && st[to - 16] == 'P' && canon[to - 16] == ' ') newEp = to - 8
+                if (p == 'p' && to in 32..39 && st[to + 16] == 'p' && canon[to + 16] == ' ') newEp = to + 8
+            }
+            val home = homeRights(canon)
+            for (i in 0 until 4) newCastle[i] = newCastle[i] && home[i]
+        }
+        if (kingAttacked(canon, if (newStm == 'w') 'b' else 'w')) return Feed.Unreadable // pihak yang tidak jalan sedang skak = bacaan salah
+
+        stable = canon
+        pending = null
+        pendingCount = 0
+        stm = newStm
+        ep = newEp
+        for (i in 0 until 4) castle[i] = newCastle[i]
+        val pos = Position(buildFen(canon), stm, canon, my, flipped)
+        last = pos
+        return Feed.Changed(pos)
+    }
+
+    private fun buildFen(b: CharArray): String {
+        val sb = StringBuilder()
+        for (rank in 7 downTo 0) {
+            var empty = 0
+            for (file in 0 until 8) {
+                val p = b[rank * 8 + file]
+                if (p == ' ') empty++ else {
+                    if (empty > 0) { sb.append(empty); empty = 0 }
+                    sb.append(p)
+                }
+            }
+            if (empty > 0) sb.append(empty)
+            if (rank > 0) sb.append('/')
+        }
+        sb.append(' ').append(stm).append(' ')
+        val c = StringBuilder()
+        if (castle[0]) c.append('K')
+        if (castle[1]) c.append('Q')
+        if (castle[2]) c.append('k')
+        if (castle[3]) c.append('q')
+        sb.append(if (c.isEmpty()) "-" else c.toString()).append(' ')
+        sb.append(if (ep >= 0) squareName(ep) else "-")
+        sb.append(" 0 1")
+        return sb.toString()
+    }
+
+    companion object {
+        val START: CharArray = "RNBQKBNRPPPPPPPP                                pppppppprnbqkbnr".toCharArray()
+
+        fun squareName(sq: Int): String = "${'a' + sq % 8}${1 + sq / 8}"
+
+        fun parseSquare(s: String): Int = (s[0] - 'a') + (s[1] - '1') * 8
+
+        fun canonToScreen(sq: Int, flipped: Boolean): Int {
+            val f = sq % 8
+            val rk = sq / 8
+            return if (!flipped) (7 - rk) * 8 + f else rk * 8 + (7 - f)
+        }
+
+        fun toCanon(screen: CharArray, flipped: Boolean): CharArray {
+            val out = CharArray(64)
+            for (sq in 0 until 64) out[sq] = screen[canonToScreen(sq, flipped)]
+            return out
+        }
+
+        private fun diff(a: CharArray, b: CharArray): Int {
+            var n = 0
+            for (i in 0 until 64) if (a[i] != b[i]) n++
+            return n
+        }
+
+        /** Putih di bawah layar kalau rata-rata bidak putih lebih rendah (baris lebih besar) daripada bidak hitam. */
+        fun guessFlipped(screen: CharArray): Boolean {
+            var ws = 0.0
+            var wn = 0
+            var bs = 0.0
+            var bn = 0
+            for (i in 0 until 64) {
+                val c = screen[i]
+                if (c == ' ') continue
+                if (c.isUpperCase()) { ws += i / 8; wn++ } else { bs += i / 8; bn++ }
+            }
+            if (wn == 0 || bn == 0) return false
+            return (ws / wn) < (bs / bn)
+        }
+
+        private fun basicValid(b: CharArray): Boolean {
+            var wk = 0; var bk = 0; var wp = 0; var bp = 0; var wt = 0; var bt = 0
+            for (i in 0 until 64) {
+                val c = b[i]
+                if (c == ' ') continue
+                if (c.isUpperCase()) wt++ else bt++
+                when (c) {
+                    'K' -> wk++
+                    'k' -> bk++
+                    'P' -> { wp++; if (i < 8 || i > 55) return false }
+                    'p' -> { bp++; if (i < 8 || i > 55) return false }
+                }
+            }
+            return wk == 1 && bk == 1 && wp <= 8 && bp <= 8 && wt <= 16 && bt <= 16
+        }
+
+        private fun homeRights(b: CharArray): BooleanArray = booleanArrayOf(
+            b[4] == 'K' && b[7] == 'R',
+            b[4] == 'K' && b[0] == 'R',
+            b[60] == 'k' && b[63] == 'r',
+            b[60] == 'k' && b[56] == 'r'
+        )
+
+        private val KNIGHT = arrayOf(intArrayOf(1, 2), intArrayOf(2, 1), intArrayOf(-1, 2), intArrayOf(-2, 1),
+            intArrayOf(1, -2), intArrayOf(2, -1), intArrayOf(-1, -2), intArrayOf(-2, -1))
+        private val KING = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1),
+            intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
+
+        private fun at(b: CharArray, f: Int, r: Int): Char = if (f in 0..7 && r in 0..7) b[r * 8 + f] else '.'
+
+        /** Apakah raja warna [side] sedang diserang? */
+        fun kingAttacked(b: CharArray, side: Char): Boolean {
+            val king = if (side == 'w') 'K' else 'k'
+            val ki = b.indexOf(king)
+            if (ki < 0) return false
+            return attacked(b, ki % 8, ki / 8, by = if (side == 'w') 'b' else 'w')
+        }
+
+        private fun attacked(b: CharArray, f: Int, r: Int, by: Char): Boolean {
+            fun own(c: Char) = c != ' ' && c != '.' && (c.isUpperCase() == (by == 'w'))
+            val pawn = if (by == 'w') 'P' else 'p'
+            val pr = if (by == 'w') r - 1 else r + 1
+            if (at(b, f - 1, pr) == pawn || at(b, f + 1, pr) == pawn) return true
+            val kn = if (by == 'w') 'N' else 'n'
+            for (d in KNIGHT) if (at(b, f + d[0], r + d[1]) == kn) return true
+            val kg = if (by == 'w') 'K' else 'k'
+            for (d in KING) if (at(b, f + d[0], r + d[1]) == kg) return true
+            for (d in KING) {
+                val diagonal = d[0] != 0 && d[1] != 0
+                var x = f + d[0]
+                var y = r + d[1]
+                while (x in 0..7 && y in 0..7) {
+                    val c = at(b, x, y)
+                    if (c != ' ') {
+                        if (own(c)) {
+                            val u = c.uppercaseChar()
+                            if (u == 'Q' || (diagonal && u == 'B') || (!diagonal && u == 'R')) return true
+                        }
+                        break
+                    }
+                    x += d[0]
+                    y += d[1]
+                }
+            }
+            return false
+        }
+    }
+}
