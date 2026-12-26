@@ -92,6 +92,28 @@ class Tracker {
                 canon[sq] = st[sq]
             }
         }
+        if (st != null && diff(canon, st) <= 8) {
+            // bidak berganti jenis di kotak yang sama (warna sama) hanya sah kalau bidak sejenis baru pergi dari kotak lain
+            // (tukar-menukar di satu kotak). Selain itu dianggap salah baca.
+            val orig = canon
+            canon = canon.copyOf()
+            for (sq in 0 until 64) {
+                val o = st[sq]
+                val n = orig[sq]
+                if (o != ' ' && n != ' ' && o != n && o.isUpperCase() == n.isUpperCase()) {
+                    var legit = false
+                    if (pieceCount(orig, n) <= pieceCount(st, n)) {
+                        for (s2 in 0 until 64) {
+                            if (s2 == sq || orig[s2] != ' ') continue
+                            if (st[s2] == n) { legit = true; break }
+                        }
+                    }
+                    if (!legit) canon[sq] = o
+                }
+            }
+            // jumlah bidak tidak mungkin bertambah
+            if (count(canon, true) > count(st, true) || count(canon, false) > count(st, false)) return Feed.Unreadable
+        }
         if (!basicValid(canon)) return Feed.Unreadable
         if (st != null && canon.contentEquals(st)) {
             pending = null
@@ -188,6 +210,18 @@ class Tracker {
             val out = CharArray(64)
             for (sq in 0 until 64) out[sq] = screen[canonToScreen(sq, flipped)]
             return out
+        }
+
+        private fun pieceCount(b: CharArray, p: Char): Int {
+            var n = 0
+            for (c in b) if (c == p) n++
+            return n
+        }
+
+        private fun count(b: CharArray, white: Boolean): Int {
+            var n = 0
+            for (c in b) if (c != ' ' && c.isUpperCase() == white) n++
+            return n
         }
 
         private fun diff(a: CharArray, b: CharArray): Int {

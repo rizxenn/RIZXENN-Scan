@@ -14,7 +14,7 @@ import kotlin.math.min
  *   3. bentuk bidak dicocokkan dengan template hasil kalibrasi di posisi awal
  *   4. warna bidak dari luminansi bagian dalam siluet
  */
-class SquareInfo(val occupied: Boolean, val sil: IntArray, val lum: Float, val area: Int)
+class SquareInfo(val occupied: Boolean, val sil: IntArray, val lum: Float, val area: Int, val blob: Boolean = false)
 
 class Profile(val templates: Map<Char, List<IntArray>>, val lumThreshold: Float) {
     fun serialize(): String {
@@ -69,7 +69,8 @@ object Recognizer {
     private const val G_EDGE = 110
     private const val MIN_AREA = 110
     private const val MIN_SIDE = 12
-    private const val MIN_IOU = 0.5f
+    private const val MIN_IOU = 0.58f
+    private const val MIN_MARGIN = 0.04f
 
     private val BACK = charArrayOf('R', 'N', 'B', 'Q', 'K', 'B', 'N', 'R')
     private val BACK_FLIP = charArrayOf('R', 'N', 'B', 'K', 'Q', 'B', 'N', 'R')
@@ -391,6 +392,7 @@ object Recognizer {
             sil = edgeSilhouette(r, g, b)
             area = count(sil)
         }
+        val blob = area > A_MAX // masih berupa piringan besar (lingkaran/sorotan aplikasi): bentuk bidak tak bisa dipercaya
         if (area == 0) return SquareInfo(false, IntArray(S), 0f, 0)
         var minX = S
         var maxX = -1
@@ -404,7 +406,7 @@ object Recognizer {
         }
         val occ = area >= MIN_AREA && (maxX - minX + 1) >= MIN_SIDE && (maxY - minY + 1) >= MIN_SIDE
         val lum = if (occ) bodyLum(r, g, b, sil) else 0f
-        return SquareInfo(occ, pack(sil), lum, area)
+        return SquareInfo(occ, pack(sil), lum, area, blob)
     }
 
     fun readSquares(px: IntArray): Array<SquareInfo> =
@@ -431,16 +433,26 @@ object Recognizer {
         return best
     }
 
+    /** Tipe terbaik, atau '?' kalau skor rendah atau terlalu mirip dengan tipe lain. */
     private fun classify(profile: Profile, sil: IntArray): Pair<Char, Float> {
         var best = 0f
         var bt = '?'
-        for ((t, list) in profile.templates) for (tm in list) {
-            val v = iouShift(sil, tm)
-            if (v > best) {
-                best = v
+        var second = 0f
+        for ((t, list) in profile.templates) {
+            var tb = 0f
+            for (tm in list) {
+                val v = iouShift(sil, tm)
+                if (v > tb) tb = v
+            }
+            if (tb > best) {
+                second = best
+                best = tb
                 bt = t
+            } else if (tb > second) {
+                second = tb
             }
         }
+        if (best - second < MIN_MARGIN) return Pair('?', 0f)
         return Pair(bt, best)
     }
 
@@ -454,7 +466,7 @@ object Recognizer {
             val s = sqs[i]
             if (!s.occupied) continue
             occ++
-            val (t, v) = classify(profile, s.sil)
+            val (t, v) = if (s.blob) Pair('?', 0f) else classify(profile, s.sil)
             if (v < MIN_IOU) {
                 cells[i] = 'x'
                 unknown++
