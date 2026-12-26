@@ -14,7 +14,7 @@ is_arm64_elf() { file "$1" | grep -q 'ELF 64-bit.*\(ARM aarch64\|aarch64\)'; }
 
 try_download() {
   local asset
-  asset="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' | grep -i android | grep -i armv8 | head -1 || true)"
+  asset="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' | grep -i android | grep -iE 'arm64|armv8' | head -1 || true)"
   [ -n "$asset" ] || return 1
   echo "Aset: $asset"
   rm -rf /tmp/sf && mkdir -p /tmp/sf
@@ -49,3 +49,5 @@ fi
 chmod +x "$OUT"
 is_arm64_elf "$OUT" || { echo "libstockfish.so bukan ELF arm64"; file "$OUT"; exit 1; }
 ls -l "$OUT"
+strings "$OUT" | grep -m1 -i "Stockfish" || true
+echo "Stockfish terpasang dari rilis terbaru: $TAG"

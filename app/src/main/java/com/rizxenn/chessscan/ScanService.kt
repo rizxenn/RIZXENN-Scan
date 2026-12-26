@@ -41,7 +41,7 @@ class ScanService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "rizxenn_scan"
-        private val STRENGTHS = intArrayOf(1000, 2000, 4000, 8000)
+        private val STRENGTHS = intArrayOf(1000, 3000, 6000, 12000)
     }
 
     private lateinit var wm: WindowManager
@@ -162,6 +162,19 @@ class ScanService : Service() {
             .putBoolean("opp", analyzeOpponent).putBoolean("arrow", showArrow).apply()
     }
 
+    private fun saveBox(box: FloatArray) {
+        prefs().edit().putFloat("box_l", box[0]).putFloat("box_t", box[1])
+            .putFloat("box_r", box[2]).putFloat("box_b", box[3]).apply()
+    }
+
+    private fun loadBox(): FloatArray? {
+        val p = prefs()
+        if (!p.contains("box_l")) return null
+        val b = floatArrayOf(p.getFloat("box_l", 0f), p.getFloat("box_t", 0f),
+            p.getFloat("box_r", 0f), p.getFloat("box_b", 0f))
+        return if (b[2] - b[0] > 100f && b[3] - b[1] > 100f) b else null
+    }
+
     private fun loadProfile(slot: Int): Profile? = Profile.parse(prefs().getString("profile_$slot", null))
 
     private fun toast(msg: String) {
@@ -260,6 +273,7 @@ class ScanService : Service() {
             setStatus(if (profile == null) "Profil $profileSlot kosong. Kalibrasi di posisi awal." else "Profil $profileSlot dimuat.")
         }
         fv.showArrow = showArrow
+        loadBox()?.let { b -> fv.post { fv.setScreenRect(b[0], b[1], b[2], b[3]) } }
     }
 
     private fun setTouchable(touchable: Boolean) {
@@ -275,6 +289,8 @@ class ScanService : Service() {
         if (fv.mode == FrameView.Mode.ADJUST) {
             fv.mode = FrameView.Mode.PASS
             setTouchable(false)
+            val r = fv.screenRect()
+            saveBox(floatArrayOf(r.left, r.top, r.right, r.bottom))
             setStatus("Kotak dikunci.")
         } else {
             if (scanning) stopScanning()
@@ -311,7 +327,8 @@ class ScanService : Service() {
             setStatus("libstockfish.so tidak ada di APK (build Stockfish gagal?)")
             return
         }
-        val e = UciEngine(path)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        val e = UciEngine(path, threads = cores, hashMb = 128)
         if (!e.start()) {
             setStatus("Stockfish gagal jalan: ${e.error}")
             return
@@ -363,18 +380,40 @@ class ScanService : Service() {
             try {
                 cap.waitForFrameAfter(c0, 600)
                 try { Thread.sleep(60) } catch (_: InterruptedException) {}
-                val reg = grabAround(cap, rough)
+                val scr = screenSize()
+                val reg = cap.grab(0, 0, scr.x, scr.y)
                 main.post { fv.suppressAll = false; fv.invalidate(); pv.alpha = 1f }
                 if (reg == null) { setStatus("Belum ada gambar layar. Coba lagi."); return@post }
-                val local = floatArrayOf(rough[0] - reg.x0, rough[1] - reg.y0, rough[2] - reg.x0, rough[3] - reg.y0)
-                val w = local[2] - local[0]
-                val grid = Recognizer.gridFit(reg.px, reg.w, reg.h, local)
-                val fine = Recognizer.refineBox(reg.px, reg.w, reg.h, grid, w * 0.015f, 3)
-                val px = Recognizer.resample(reg.px, reg.w, reg.h, fine[0], fine[1], fine[2], fine[3])
-                val res = Recognizer.calibrate(px)
-                val cal = res.calibration
-                if (cal == null) {
-                    setStatus(res.error ?: "Kalibrasi gagal")
+                // Coba kotak pengguna dulu, lalu cari papan di seluruh layar:
+                // kotak bawaan sering tidak pas (papan selebar layar, posisi beda tiap aplikasi).
+                val candidates = ArrayList<FloatArray>()
+                candidates.add(rough)
+                val minDim = minOf(scr.x, scr.y).toFloat()
+                for (frac in floatArrayOf(1.0f, 0.96f, 0.92f, 0.88f, 0.84f)) {
+                    val size = minDim * frac
+                    val x0 = (scr.x - size) / 2f
+                    var y0 = 0f
+                    while (y0 + size <= scr.y + 1f) {
+                        candidates.add(floatArrayOf(x0, y0, x0 + size, y0 + size))
+                        y0 += size / 16f
+                    }
+                }
+                var cal: Calibration? = null
+                var fine: FloatArray? = null
+                var lastError: String? = null
+                for (cand in candidates) {
+                    val local = floatArrayOf(cand[0] - reg.x0, cand[1] - reg.y0, cand[2] - reg.x0, cand[3] - reg.y0)
+                    val w = local[2] - local[0]
+                    val grid = Recognizer.gridFit(reg.px, reg.w, reg.h, local)
+                    val f = Recognizer.refineBox(reg.px, reg.w, reg.h, grid, w * 0.015f, 3)
+                    val px = Recognizer.resample(reg.px, reg.w, reg.h, f[0], f[1], f[2], f[3])
+                    val res = Recognizer.calibrate(px)
+                    if (res.calibration != null) { cal = res.calibration; fine = f; break }
+                    lastError = res.error
+                }
+                if (cal == null || fine == null) {
+                    setStatus((lastError ?: "Kalibrasi gagal") +
+                        " Kalibrasi hanya bisa di posisi awal permainan; kalau profil sudah ada, langsung tekan ON saja.")
                     return@post
                 }
                 prefs().edit().putString("profile_$profileSlot", cal.profile.serialize()).apply()
@@ -383,6 +422,7 @@ class ScanService : Service() {
                 val sb = floatArrayOf(fine[0] + reg.x0, fine[1] + reg.y0, fine[2] + reg.x0, fine[3] + reg.y0)
                 baseBox = sb
                 fineBox = null
+                saveBox(sb)
                 main.post { fv.setScreenRect(sb[0], sb[1], sb[2], sb[3]) }
                 refreshLabels()
                 setStatus("Kalibrasi OK (profil $profileSlot, ${if (cal.flipped) "hitam" else "putih"} di bawah). Tekan ON.")

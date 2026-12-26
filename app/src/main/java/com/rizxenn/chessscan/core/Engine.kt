@@ -41,6 +41,8 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
     private var bestDepth = 0
     private var lastInfo: EngineInfo? = null
     @Volatile private var ready = false
+    @Volatile var name: String? = null
+        private set
     @Volatile var error: String? = null
         private set
 
@@ -57,6 +59,8 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
             send("setoption name Threads value $threads")
             send("setoption name Hash value $hashMb")
             send("setoption name MultiPV value 1")
+            send("setoption name UCI_ShowWDL value true")
+            send("setoption name Skill Level value 20")
             send("isready")
             true
         } catch (e: Exception) {
@@ -124,6 +128,7 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
     }
 
     private fun handleLine(line: String) {
+        if (line.startsWith("id name ")) { name = line.removePrefix("id name ").trim(); return }
         if (line == "readyok") { ready = true; return }
         if (line.startsWith("info ")) {
             val info = parseInfo(line) ?: return
