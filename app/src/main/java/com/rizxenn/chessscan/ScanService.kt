@@ -43,6 +43,7 @@ class ScanService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "rizxenn_scan"
         private val STRENGTHS = intArrayOf(1000, 3000, 6000, 12000)
+        private const val RAILWAY_URL = "https://stockfish-railway-production-53746b8d.up.railway.app"
     }
 
     private lateinit var wm: WindowManager
@@ -58,6 +59,7 @@ class ScanService : Service() {
     private var panelParams: WindowManager.LayoutParams? = null
 
     private var engine: UciEngine? = null
+    @Volatile private var analysisGen = 0
     private val tracker = Tracker()
     private var profile: Profile? = null
     private var profileSlot = 1
@@ -568,8 +570,42 @@ class ScanService : Service() {
             setStatus("Giliran lawan…")
             return
         }
-        setStatus("Menganalisis…")
-        e.analyse(pos.fen, STRENGTHS[strengthIdx]) { info -> onEngineInfo(pos, info) }
+        setStatus("Menganalisis (Railway)…")
+        val gen = ++analysisGen
+        val mt = STRENGTHS[strengthIdx]
+        Thread({
+            val info = remoteAnalyse(pos.fen, mt)
+            if (gen != analysisGen) return@Thread
+            if (info != null) onEngineInfo(pos, info)
+            else {
+                setStatus("Railway tidak menjawab, pakai lokal…")
+                e.analyse(pos.fen, mt) { i -> if (gen == analysisGen) onEngineInfo(pos, i) }
+            }
+        }, "railway-engine").start()
+    }
+
+
+    private fun remoteAnalyse(fen: String, movetime: Int): EngineInfo? {
+        return try {
+            val conn = java.net.URL(RAILWAY_URL).openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 5000
+            conn.readTimeout = movetime + 10000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val body = org.json.JSONObject().put("fen", fen).put("movetime", movetime).toString()
+            conn.outputStream.use { it.write(body.toByteArray()) }
+            if (conn.responseCode != 200) return null
+            val text = conn.inputStream.bufferedReader().readText()
+            val j = org.json.JSONObject(text)
+            val best = j.optString("bestmove")
+            if (best.length < 4) return null
+            val pv = mutableListOf<String>()
+            val arr = j.optJSONArray("pv")
+            if (arr != null) for (i in 0 until arr.length()) pv.add(arr.optString(i))
+            EngineInfo(j.optInt("depth"), if (j.has("cp")) j.optInt("cp") else null,
+                if (j.has("mate")) j.optInt("mate") else null, best, pv, true)
+        } catch (e: Exception) { null }
     }
 
     private fun onEngineInfo(pos: Position, info: EngineInfo) {
