@@ -65,7 +65,7 @@ class Tracker {
     fun current(): Position? = last
 
     fun feed(screen: CharArray): Feed {
-        if (screen.any { it == 'x' }) return Feed.Unreadable
+        if (screen.count { it == 'x' } > 4) return Feed.Unreadable
         if (!orientationKnown) {
             flipped = guessFlipped(screen)
             orientationKnown = true
@@ -81,6 +81,15 @@ class Tracker {
                     flipped = !flipped
                     canon = alt
                 }
+            }
+        }
+        if (canon.any { it == 'x' }) {
+            // kotak tak dikenali (tertimpa titik langkah / panah / sorotan): anggap bidaknya sama seperti sebelumnya
+            if (st == null) return Feed.Unreadable
+            canon = canon.copyOf()
+            for (sq in 0 until 64) if (canon[sq] == 'x') {
+                if (st[sq] == ' ') return Feed.Unreadable
+                canon[sq] = st[sq]
             }
         }
         if (!basicValid(canon)) return Feed.Unreadable

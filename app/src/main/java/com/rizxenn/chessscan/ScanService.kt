@@ -67,6 +67,8 @@ class ScanService : Service() {
     @Volatile private var scanning = false
     @Volatile private var busy = false
     private var baseBox: FloatArray? = null   // kotak papan di koordinat layar
+    private var fineBox: FloatArray? = null   // hasil penyelarasan halus terakhir
+    private var scanCount = 0
     private var unreadable = 0
     private var started = false
     private var lastText = ""
@@ -380,6 +382,7 @@ class ScanService : Service() {
                 tracker.setOrientation(cal.flipped)
                 val sb = floatArrayOf(fine[0] + reg.x0, fine[1] + reg.y0, fine[2] + reg.x0, fine[3] + reg.y0)
                 baseBox = sb
+                fineBox = null
                 main.post { fv.setScreenRect(sb[0], sb[1], sb[2], sb[3]) }
                 refreshLabels()
                 setStatus("Kalibrasi OK (profil $profileSlot, ${if (cal.flipped) "hitam" else "putih"} di bawah). Tekan ON.")
@@ -409,6 +412,7 @@ class ScanService : Service() {
         }
         val rect = fv.screenRect()
         baseBox = floatArrayOf(rect.left, rect.top, rect.right, rect.bottom)
+        fineBox = null
         unreadable = 0
         tracker.reset()
         scanning = true
@@ -438,7 +442,7 @@ class ScanService : Service() {
                     busy = false
                 }
             }
-            if (scanning) workerHandler?.postDelayed(this, 500)
+            if (scanning) workerHandler?.postDelayed(this, 250)
         }
     }
 
@@ -448,7 +452,9 @@ class ScanService : Service() {
         val prof = profile ?: return
         val fv = frame ?: return
         var reg = grabAround(cap, base) ?: run { setStatus("Menunggu gambar layar…"); return }
-        var result = readRegion(prof, reg, base)
+        scanCount++
+        var result = readRegion(prof, reg, base, fineBox == null || scanCount % 8 == 0)
+        if (result.unknown > 0) result = readRegion(prof, reg, base, true)
 
         // panah kita sendiri bisa menutupi bidak: sembunyikan sebentar lalu baca ulang
         if (result.unknown > 0 && fv.showArrow && fv.arrowFrom >= 0) {
@@ -457,7 +463,7 @@ class ScanService : Service() {
             cap.waitForFrameAfter(c0, 400)
             try { Thread.sleep(40) } catch (_: InterruptedException) {}
             reg = grabAround(cap, base) ?: reg
-            result = readRegion(prof, reg, base)
+            result = readRegion(prof, reg, base, true)
             main.post { fv.suppressArrow = false; fv.invalidate() }
         }
 
@@ -483,10 +489,17 @@ class ScanService : Service() {
 
     private class Reading(val cells: CharArray, val unknown: Int)
 
-    private fun readRegion(prof: Profile, reg: RegionPixels, base: FloatArray): Reading {
+    private fun readRegion(prof: Profile, reg: RegionPixels, base: FloatArray, refine: Boolean): Reading {
         val local = floatArrayOf(base[0] - reg.x0, base[1] - reg.y0, base[2] - reg.x0, base[3] - reg.y0)
         val w = local[2] - local[0]
-        val fine = Recognizer.refineBox(reg.px, reg.w, reg.h, local, w * 0.01f, 2)
+        val prev = fineBox
+        val fine = if (!refine && prev != null) {
+            floatArrayOf(prev[0] - reg.x0, prev[1] - reg.y0, prev[2] - reg.x0, prev[3] - reg.y0)
+        } else {
+            val f = Recognizer.refineBox(reg.px, reg.w, reg.h, local, w * 0.01f, 2)
+            fineBox = floatArrayOf(f[0] + reg.x0, f[1] + reg.y0, f[2] + reg.x0, f[3] + reg.y0)
+            f
+        }
         val px = Recognizer.resample(reg.px, reg.w, reg.h, fine[0], fine[1], fine[2], fine[3])
         val r = Recognizer.read(prof, px)
         return Reading(r.cells, r.unknown)
@@ -498,6 +511,7 @@ class ScanService : Service() {
         val g = Recognizer.gridFit(reg.px, reg.w, reg.h, local)
         if (abs(g[2] - g[0] - (local[2] - local[0])) < 0.15f * (local[2] - local[0])) {
             baseBox = floatArrayOf(g[0] + reg.x0, g[1] + reg.y0, g[2] + reg.x0, g[3] + reg.y0)
+            fineBox = null
         }
     }
 
