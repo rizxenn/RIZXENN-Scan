@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Toast
+import com.rizxenn.chessscan.core.Calibration
 import com.rizxenn.chessscan.core.EngineInfo
 import com.rizxenn.chessscan.core.Feed
 import com.rizxenn.chessscan.core.Position
