@@ -38,8 +38,10 @@ class Tracker {
     private val castle = BooleanArray(4) // K Q k q
     private var ep = -1
     private var last: Position? = null
+    private var succ: List<GameState>? = null   // papan yang mungkin muncul dari [stable] dalam 1-2 langkah sah
 
     fun reset() {
+        succ = null
         stable = null
         pending = null
         pendingCount = 0
@@ -115,6 +117,17 @@ class Tracker {
             if (count(canon, true) > count(st, true) || count(canon, false) > count(st, false)) return Feed.Unreadable
         }
         if (!basicValid(canon)) return Feed.Unreadable
+        var matched: GameState? = null
+        var needed = 2
+        if (st != null && !canon.contentEquals(st)) {
+            val m = if (useLegal) matchLegal(st, canon) else null
+            if (m != null) {
+                canon = m.board
+                matched = m
+            } else if (useLegal && diff(canon, st) <= 8) {
+                needed = 3 // perubahan yang tidak bisa dijelaskan satu/dua langkah sah: tahan sampai benar-benar stabil
+            }
+        }
         if (st != null && canon.contentEquals(st)) {
             pending = null
             pendingCount = 0
@@ -125,7 +138,7 @@ class Tracker {
             pending = canon
             pendingCount = 1
         }
-        if (pendingCount < 2) return Feed.Unstable
+        if (pendingCount < needed) return Feed.Unstable
 
         // bacaan baru sudah stabil -> tentukan giliran
         val my = if (flipped) 'b' else 'w'
@@ -154,9 +167,16 @@ class Tracker {
             val home = homeRights(canon)
             for (i in 0 until 4) newCastle[i] = newCastle[i] && home[i]
         }
+        if (matched != null && canon.contentEquals(matched.board)) {
+            // langkah sah teridentifikasi: giliran, rokade, en passant pasti
+            newStm = matched.stm
+            newEp = matched.ep
+            for (i in 0 until 4) newCastle[i] = matched.castle[i]
+        }
         if (kingAttacked(canon, if (newStm == 'w') 'b' else 'w')) return Feed.Unreadable // pihak yang tidak jalan sedang skak = bacaan salah
 
         stable = canon
+        succ = null
         pending = null
         pendingCount = 0
         stm = newStm
@@ -165,6 +185,46 @@ class Tracker {
         val pos = Position(buildFen(canon), stm, canon, my, flipped)
         last = pos
         return Feed.Changed(pos)
+    }
+
+    private fun successors(st: CharArray): List<GameState> {
+        succ?.let { return it }
+        val out = ArrayList<GameState>(1200)
+        val other = if (stm == 'w') 'b' else 'w'
+        val starts = listOf(
+            GameState(st, stm, castle.copyOf(), ep),
+            GameState(st, other, castle.copyOf(), -1)
+        )
+        for (s0 in starts) {
+            val l1 = ArrayList<GameState>()
+            for (m in Chess.legalMoves(s0)) l1.add(Chess.apply(s0, m))
+            out.addAll(l1)
+            for (s1 in l1) for (m in Chess.legalMoves(s1)) out.add(Chess.apply(s1, m))
+        }
+        succ = out
+        return out
+    }
+
+    /**
+     * Samakan bacaan dengan posisi yang bisa dicapai dari [st] lewat 1-2 langkah sah (urutan giliran mana pun).
+     * Kalau ada tepat satu papan sah yang beda paling banyak 2 kotak, bacaan "dibetulkan" ke papan itu.
+     */
+    private fun matchLegal(st: CharArray, canon: CharArray): GameState? {
+        var best: GameState? = null
+        var bestD = 99
+        var tie = false
+        for (c in successors(st)) {
+            val d = diff(c.board, canon)
+            if (d < bestD) {
+                best = c; bestD = d; tie = false
+            } else if (d == bestD && best != null && !c.board.contentEquals(best.board)) tie = true
+            if (bestD == 0) break
+        }
+        // papan sekarang sendiri (bacaan salah satu dua kotak)
+        val dSelf = diff(st, canon)
+        if (bestD > 0 && dSelf <= bestD) return null // lebih mirip papan sekarang: biarkan logika lama
+        if (best == null || bestD > 2 || (bestD > 0 && tie)) return null
+        return best
     }
 
     private fun buildFen(b: CharArray): String {
@@ -194,6 +254,7 @@ class Tracker {
     }
 
     companion object {
+        @JvmField var useLegal = true
         val START: CharArray = "RNBQKBNRPPPPPPPP                                pppppppprnbqkbnr".toCharArray()
 
         fun squareName(sq: Int): String = "${'a' + sq % 8}${1 + sq / 8}"

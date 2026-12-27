@@ -24,6 +24,7 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Toast
 import com.rizxenn.chessscan.core.Calibration
+import com.rizxenn.chessscan.core.Chess
 import com.rizxenn.chessscan.core.Analysis
 import com.rizxenn.chessscan.core.AnalysisRouter
 import com.rizxenn.chessscan.core.Backend
@@ -651,6 +652,7 @@ class ScanService : Service() {
             if (i >= 3) break
             val mv = l.move
             if (mv.length < 4) continue
+            if (!Chess.isLegalUci(pos.fen, mv)) continue // langkah mustahil (bacaan papan salah): jangan digambar
             val from = Tracker.parseSquare(mv.substring(0, 2))
             val to = Tracker.parseSquare(mv.substring(2, 4))
             if (from !in 0..63 || to !in 0..63) continue
