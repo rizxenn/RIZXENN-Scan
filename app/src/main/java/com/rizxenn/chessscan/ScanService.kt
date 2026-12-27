@@ -24,7 +24,10 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Toast
 import com.rizxenn.chessscan.core.Calibration
-import com.rizxenn.chessscan.core.EngineInfo
+import com.rizxenn.chessscan.core.Analysis
+import com.rizxenn.chessscan.core.AnalysisRouter
+import com.rizxenn.chessscan.core.Backend
+import com.rizxenn.chessscan.core.RemoteEngine
 import com.rizxenn.chessscan.core.Feed
 import com.rizxenn.chessscan.core.Position
 import com.rizxenn.chessscan.core.Profile
@@ -32,6 +35,8 @@ import com.rizxenn.chessscan.core.Recognizer
 import com.rizxenn.chessscan.core.Tracker
 import com.rizxenn.chessscan.core.UciEngine
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -42,8 +47,7 @@ class ScanService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "rizxenn_scan"
-        private val STRENGTHS = intArrayOf(1000, 3000, 6000, 12000)
-        private const val RAILWAY_URL = "https://stockfish-railway-production-53746b8d.up.railway.app"
+        private const val SCAN_INTERVAL_MS = 200L
     }
 
     private lateinit var wm: WindowManager
@@ -59,7 +63,9 @@ class ScanService : Service() {
     private var panelParams: WindowManager.LayoutParams? = null
 
     private var engine: UciEngine? = null
-    @Volatile private var analysisGen = 0
+    private var router: AnalysisRouter? = null
+    private var sched: ScheduledExecutorService? = null
+    @Volatile private var currentPos: Position? = null
     private val tracker = Tracker()
     private var profile: Profile? = null
     private var profileSlot = 1
@@ -128,7 +134,9 @@ class ScanService : Service() {
         try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
         frame = null
         panel = null
+        router?.cancel()
         engine?.shutdown()
+        sched?.shutdownNow()
         capture?.release()
         try { projection?.stop() } catch (_: Exception) {}
         worker?.quitSafely()
@@ -155,13 +163,13 @@ class ScanService : Service() {
     private fun loadSettings() {
         val p = prefs()
         profileSlot = p.getInt("slot", 1).coerceIn(1, 3)
-        strengthIdx = p.getInt("strength", 1).coerceIn(0, STRENGTHS.size - 1)
+        strengthIdx = Config.timeIdx(this)
         analyzeOpponent = p.getBoolean("opp", false)
         showArrow = p.getBoolean("arrow", true)
     }
 
     private fun saveSettings() {
-        prefs().edit().putInt("slot", profileSlot).putInt("strength", strengthIdx)
+        prefs().edit().putInt("slot", profileSlot).putInt("mt_idx", strengthIdx)
             .putBoolean("opp", analyzeOpponent).putBoolean("arrow", showArrow).apply()
     }
 
@@ -224,7 +232,7 @@ class ScanService : Service() {
         var startPx = 0
         var startPy = 0
         var moved = false
-        pv.status.setOnTouchListener { _, e ->
+        pv.header.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startPx = pp.x; startPy = pp.y; moved = false
@@ -265,7 +273,7 @@ class ScanService : Service() {
             if (scanning && cur != null) onPosition(cur)
         }
         pv.onStrength = {
-            strengthIdx = (strengthIdx + 1) % STRENGTHS.size
+            strengthIdx = (strengthIdx + 1) % Config.TIME_MS.size
             saveSettings(); refreshLabels()
         }
         pv.onProfile = {
@@ -308,10 +316,12 @@ class ScanService : Service() {
         main.post {
             val p = panel ?: return@post
             p.btnOn.text = if (scanning) "OFF" else "ON"
-            p.setButtonColor(p.btnOn, if (scanning) Color.rgb(190, 60, 60) else Color.rgb(40, 150, 90))
-            p.btnArrow.text = if (showArrow) "PANAH: ON" else "PANAH: TDK"
-            p.btnOpp.text = if (analyzeOpponent) "LAWAN: YA" else "LAWAN: TDK"
-            p.btnStrength.text = "KUAT: ${STRENGTHS[strengthIdx] / 1000}s"
+            p.setButtonColor(p.btnOn, if (scanning) Ui.RED else Ui.GREEN)
+            p.btnArrow.text = if (showArrow) "PANAH ✓" else "PANAH ✗"
+            p.setButtonColor(p.btnArrow, if (showArrow) Ui.BLUE else Ui.BTN)
+            p.btnOpp.text = if (analyzeOpponent) "LAWAN ✓" else "LAWAN ✗"
+            p.setButtonColor(p.btnOpp, if (analyzeOpponent) Ui.BLUE else Ui.BTN)
+            p.btnStrength.text = Config.TIME_NAMES[strengthIdx]
             p.btnProfile.text = "PROFIL $profileSlot" + if (profile == null) "*" else ""
             p.btnAtur.text = if (frame?.mode == FrameView.Mode.ADJUST) "KUNCI" else "ATUR"
         }
@@ -319,24 +329,60 @@ class ScanService : Service() {
 
     private fun setStatus(text: String) {
         lastText = text
-        main.post { panel?.status?.text = text }
+        main.post { panel?.setStatus(text) }
     }
 
     // ------------------------------------------------------------------ engine
 
     private fun startEngine() {
-        val path = applicationInfo.nativeLibraryDir + "/libstockfish.so"
-        if (!File(path).exists()) {
-            setStatus("libstockfish.so tidak ada di APK (build Stockfish gagal?)")
+        val mode = Config.mode(this)
+        val sc = Executors.newScheduledThreadPool(1)
+        sched = sc
+        var localBackend: Backend? = null
+        if (mode != Config.MODE_REMOTE) {
+            val path = applicationInfo.nativeLibraryDir + "/libstockfish.so"
+            if (!File(path).exists()) {
+                if (mode == Config.MODE_LOCAL) setStatus("libstockfish.so tidak ada di APK (build Stockfish gagal?)")
+            } else {
+                val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+                val e = UciEngine(path, threads = cores, hashMb = 128, multipv = 3)
+                if (e.start()) {
+                    engine = e
+                    localBackend = object : Backend {
+                        override val label = "Lokal"
+                        override fun start(fen: String, movetime: Int, multipv: Int,
+                                           onUpdate: (Analysis) -> Unit, onFail: (String) -> Unit) {
+                            e.analyse(fen, movetime, onUpdate)
+                        }
+                        override fun cancel() = e.cancel()
+                    }
+                } else if (mode == Config.MODE_LOCAL) {
+                    setStatus("Stockfish gagal jalan: ${e.error}")
+                }
+            }
+        }
+        var remoteBackend: Backend? = null
+        if (mode != Config.MODE_LOCAL) {
+            val re = RemoteEngine(Config.url(this), Config.apiKey(this))
+            remoteBackend = object : Backend {
+                @Volatile private var h: RemoteEngine.Handle? = null
+                override val label = "Railway"
+                override fun start(fen: String, movetime: Int, multipv: Int,
+                                   onUpdate: (Analysis) -> Unit, onFail: (String) -> Unit) {
+                    h?.cancel()
+                    h = re.analyse(fen, movetime, multipv, onUpdate, onFail)
+                }
+                override fun cancel() { h?.cancel() }
+            }
+        }
+        if (remoteBackend == null && localBackend == null) {
+            setStatus("Tidak ada mesin yang siap. Cek pengaturan.")
             return
         }
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
-        val e = UciEngine(path, threads = cores, hashMb = 128)
-        if (!e.start()) {
-            setStatus("Stockfish gagal jalan: ${e.error}")
-            return
-        }
-        engine = e
+        val r = AnalysisRouter(remoteBackend, localBackend, sc)
+        r.onResult = { a -> onAnalysis(a) }
+        r.onNotice = { n -> setStatus(n) }
+        router = r
     }
 
     // ------------------------------------------------------------------ geometri layar
@@ -446,8 +492,8 @@ class ScanService : Service() {
             setStatus("Profil kosong. Buka papan di posisi awal lalu tekan KALIBRASI.")
             return
         }
-        if (engine == null) {
-            setStatus("Stockfish belum siap: ${lastText}")
+        if (router == null) {
+            setStatus("Mesin belum siap: ${lastText}")
         }
         if (fv.mode == FrameView.Mode.ADJUST) {
             fv.mode = FrameView.Mode.PASS
@@ -466,8 +512,12 @@ class ScanService : Service() {
 
     private fun stopScanning() {
         scanning = false
-        engine?.cancel()
-        main.post { frame?.setArrow(-1, -1); frame?.borderColor = Color.rgb(0, 200, 255) }
+        router?.cancel()
+        currentPos = null
+        main.post {
+            frame?.clearArrows(); frame?.borderColor = Color.rgb(0, 200, 255)
+            panel?.clearLines(); panel?.setDot(Ui.ACCENT); panel?.setSummary("Berhenti")
+        }
         refreshLabels()
         setStatus("Pemindaian berhenti.")
     }
@@ -485,7 +535,7 @@ class ScanService : Service() {
                     busy = false
                 }
             }
-            if (scanning) workerHandler?.postDelayed(this, 250)
+            if (scanning) workerHandler?.postDelayed(this, SCAN_INTERVAL_MS)
         }
     }
 
@@ -500,7 +550,7 @@ class ScanService : Service() {
         if (result.unknown > 0) result = readRegion(prof, reg, base, true)
 
         // panah kita sendiri bisa menutupi bidak: sembunyikan sebentar lalu baca ulang
-        if (result.unknown > 0 && fv.showArrow && fv.arrowFrom >= 0) {
+        if (result.unknown > 0 && fv.showArrow && fv.hasArrows()) {
             val c0 = cap.frameCounter
             main.post { fv.suppressArrow = true; fv.invalidate() }
             cap.waitForFrameAfter(c0, 400)
@@ -514,17 +564,17 @@ class ScanService : Service() {
             is Feed.Unreadable -> {
                 unreadable++
                 if (unreadable == 3) setStatus("Papan tidak terbaca. Cek kotak (ATUR) atau kalibrasi ulang.")
-                main.post { fv.borderColor = Color.rgb(230, 70, 70) }
+                main.post { fv.borderColor = Color.rgb(230, 70, 70); panel?.setDot(Ui.RED) }
                 if (unreadable % 6 == 5) refit(reg, base)
             }
             is Feed.Unstable -> {}
             is Feed.NoChange -> {
                 unreadable = 0
-                main.post { fv.borderColor = Color.rgb(60, 210, 120) }
+                main.post { fv.borderColor = Color.rgb(60, 210, 120); panel?.setDot(Ui.GREEN) }
             }
             is Feed.Changed -> {
                 unreadable = 0
-                main.post { fv.borderColor = Color.rgb(60, 210, 120) }
+                main.post { fv.borderColor = Color.rgb(60, 210, 120); panel?.setDot(Ui.GREEN) }
                 onPosition(f.position)
             }
         }
@@ -561,67 +611,63 @@ class ScanService : Service() {
     // ------------------------------------------------------------------ analisis
 
     private fun onPosition(pos: Position) {
-        main.post { frame?.setArrow(-1, -1) }
-        val e = engine
-        if (e == null) { setStatus("Stockfish belum siap"); return }
+        currentPos = null
+        main.post { frame?.clearArrows(); panel?.clearLines() }
+        val r = router
+        if (r == null) { setStatus("Mesin belum siap"); return }
         val myTurn = pos.stm == pos.myColor
         if (!myTurn && !analyzeOpponent) {
-            e.cancel()
+            r.cancel()
             setStatus("Giliran lawan…")
+            main.post { panel?.setSummary("Giliran lawan") }
             return
         }
-        setStatus("Menganalisis (Railway)…")
-        val gen = ++analysisGen
-        val mt = STRENGTHS[strengthIdx]
-        Thread({
-            val info = remoteAnalyse(pos.fen, mt)
-            if (gen != analysisGen) return@Thread
-            if (info != null) onEngineInfo(pos, info)
-            else {
-                setStatus("Railway tidak menjawab, pakai lokal…")
-                e.analyse(pos.fen, mt) { i -> if (gen == analysisGen) onEngineInfo(pos, i) }
-            }
-        }, "railway-engine").start()
+        currentPos = pos
+        setStatus("Menganalisis…")
+        main.post { panel?.setSummary("Menganalisis…") }
+        r.analyse(pos.fen, Config.TIME_MS[strengthIdx], 3)
     }
 
-
-    private fun remoteAnalyse(fen: String, movetime: Int): EngineInfo? {
-        return try {
-            val conn = java.net.URL(RAILWAY_URL).openConnection() as java.net.HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.connectTimeout = 5000
-            conn.readTimeout = movetime + 10000
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            val body = org.json.JSONObject().put("fen", fen).put("movetime", movetime).toString()
-            conn.outputStream.use { it.write(body.toByteArray()) }
-            if (conn.responseCode != 200) return null
-            val text = conn.inputStream.bufferedReader().readText()
-            val j = org.json.JSONObject(text)
-            val best = j.optString("bestmove")
-            if (best.length < 4) return null
-            val pv = mutableListOf<String>()
-            val arr = j.optJSONArray("pv")
-            if (arr != null) for (i in 0 until arr.length()) pv.add(arr.optString(i))
-            EngineInfo(j.optInt("depth"), if (j.has("cp")) j.optInt("cp") else null,
-                if (j.has("mate")) j.optInt("mate") else null, best, pv, true)
-        } catch (e: Exception) { null }
+    /** "e2e4" -> "e2 → e4"; rokade dan promosi diberi bentuk yang mudah dibaca. */
+    private fun fmtMove(pos: Position, uci: String): String {
+        if (uci.length < 4) return uci
+        val from = uci.substring(0, 2)
+        val to = uci.substring(2, 4)
+        val fi = Tracker.parseSquare(from)
+        val piece = if (fi in 0..63) pos.board[fi] else ' '
+        if (piece == 'K' || piece == 'k') {
+            if (from == "e1" && to == "g1" || from == "e8" && to == "g8") return "O-O"
+            if (from == "e1" && to == "c1" || from == "e8" && to == "c8") return "O-O-O"
+        }
+        val promo = if (uci.length > 4) " =" + uci[4].uppercaseChar() else ""
+        return "$from → $to$promo"
     }
 
-    private fun onEngineInfo(pos: Position, info: EngineInfo) {
-        val mv = info.move ?: return
-        if (mv.length < 4) return
-        val from = Tracker.parseSquare(mv.substring(0, 2))
-        val to = Tracker.parseSquare(mv.substring(2, 4))
-        if (from !in 0..63 || to !in 0..63) return
-        val sf = pos.toScreen(from)
-        val st = pos.toScreen(to)
+    private fun onAnalysis(a: Analysis) {
+        val pos = currentPos ?: return
+        val arrows = ArrayList<IntArray>()
+        val rows = ArrayList<LineData>()
+        for ((i, l) in a.lines.withIndex()) {
+            if (i >= 3) break
+            val mv = l.move
+            if (mv.length < 4) continue
+            val from = Tracker.parseSquare(mv.substring(0, 2))
+            val to = Tracker.parseSquare(mv.substring(2, 4))
+            if (from !in 0..63 || to !in 0..63) continue
+            arrows.add(intArrayOf(pos.toScreen(from), pos.toScreen(to)))
+            rows.add(LineData(i, fmtMove(pos, mv), l.scoreText(), l.chance(), l.winPct(), l.drawPct(), l.lossPct()))
+        }
+        if (rows.isEmpty()) return
         val side = if (pos.stm == 'w') "Putih" else "Hitam"
-        val text = "$side: $mv   ${info.scoreText()}   d${info.depth}" + if (info.final) "  ✓" else ""
+        val text = "$side jalan · d${a.depth} · ${a.source}" + if (a.final) " ✓" else ""
         lastText = text
+        val sum = "${rows[0].move}  ${String.format(java.util.Locale.US, "%.0f%%", rows[0].chance)}"
         main.post {
-            frame?.setArrow(sf, st)
-            panel?.status?.text = text
+            frame?.setArrows(arrows)
+            panel?.showLines(rows)
+            panel?.setStatus(text)
+            panel?.setSummary(sum)
+            panel?.setDot(Ui.GREEN)
         }
     }
 }

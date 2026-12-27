@@ -1,48 +1,37 @@
 package com.rizxenn.chessscan.core
 
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
-import java.io.BufferedWriter
-
-/** Satu baris "info" dari engine, sudah diurai. [scoreCp] sudut pandang pihak yang jalan. */
-class EngineInfo(
-    val depth: Int,
-    val scoreCp: Int?,
-    val mate: Int?,
-    val move: String?,
-    val pv: List<String>,
-    val final: Boolean
-) {
-    fun scoreText(): String {
-        if (mate != null) return if (mate > 0) "M$mate" else "-M${-mate}"
-        if (scoreCp != null) {
-            val v = scoreCp / 100.0
-            return String.format(java.util.Locale.US, "%+.2f", v)
-        }
-        return "?"
-    }
-}
 
 /**
- * Pembungkus engine UCI (Stockfish) lewat proses. Satu pencarian aktif pada satu waktu;
- * permintaan baru otomatis menghentikan pencarian lama.
+ * Pembungkus engine UCI (Stockfish lokal) lewat proses. Satu pencarian aktif pada satu waktu;
+ * permintaan baru otomatis menghentikan pencarian lama. MultiPV 3 + WDL.
  */
-class UciEngine(private val path: String, private val threads: Int = 2, private val hashMb: Int = 32) {
+class UciEngine(
+    private val path: String,
+    private val threads: Int = 2,
+    private val hashMb: Int = 32,
+    private val multipv: Int = 3
+) {
     private var process: Process? = null
     private var writer: BufferedWriter? = null
     private val lock = Any()
 
-    private class Request(val fen: String, val moveTimeMs: Int, val listener: (EngineInfo) -> Unit)
+    private class Request(val fen: String, val moveTimeMs: Int, val listener: (Analysis) -> Unit) {
+        val lines = HashMap<Int, PvLine>()
+        var depth = 0
+        var lastEmit = 0L
+    }
 
     private var searching = false
     private var pending: Request? = null
     private var current: Request? = null
-    private var bestDepth = 0
-    private var lastInfo: EngineInfo? = null
-    @Volatile private var ready = false
+
     @Volatile var name: String? = null
         private set
+    @Volatile private var ready = false
     @Volatile var error: String? = null
         private set
 
@@ -58,9 +47,8 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
             send("uci")
             send("setoption name Threads value $threads")
             send("setoption name Hash value $hashMb")
-            send("setoption name MultiPV value 1")
+            send("setoption name MultiPV value $multipv")
             send("setoption name UCI_ShowWDL value true")
-            send("setoption name Skill Level value 20")
             send("isready")
             true
         } catch (e: Exception) {
@@ -81,8 +69,8 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
         }
     }
 
-    /** Mulai analisis posisi [fen]. Hasil dikirim ke [listener] (dipanggil dari thread pembaca engine). */
-    fun analyse(fen: String, moveTimeMs: Int, listener: (EngineInfo) -> Unit) {
+    /** Mulai analisis [fen]. Hasil dikirim ke [listener] (dari thread pembaca engine), dibatasi ~12x per detik. */
+    fun analyse(fen: String, moveTimeMs: Int, listener: (Analysis) -> Unit) {
         val req = Request(fen, moveTimeMs, listener)
         synchronized(lock) {
             if (searching) {
@@ -107,8 +95,6 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
         synchronized(lock) {
             current = req
             searching = true
-            bestDepth = 0
-            lastInfo = null
             send("position fen ${req.fen}")
             send("go movetime ${req.moveTimeMs}")
         }
@@ -127,26 +113,38 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
         if (error == null) error = "engine berhenti"
     }
 
+    private fun snapshot(req: Request, final: Boolean): Analysis {
+        val sorted = req.lines.values.sortedBy { it.rank }
+        return Analysis(sorted, req.depth, final, "Lokal")
+    }
+
     private fun handleLine(line: String) {
-        if (line.startsWith("id name ")) { name = line.removePrefix("id name ").trim(); return }
         if (line == "readyok") { ready = true; return }
+        if (line.startsWith("id name ")) { name = line.removePrefix("id name ").trim(); return }
         if (line.startsWith("info ")) {
-            val info = parseInfo(line) ?: return
-            val req: Request?
+            val pl = parseInfo(line) ?: return
+            var out: Analysis? = null
+            var cb: ((Analysis) -> Unit)? = null
             synchronized(lock) {
-                req = current
-                if (pending != null || req == null) return   // sudah usang
-                lastInfo = info
+                val req = current
+                if (pending != null || req == null) return
+                req.lines[pl.rank] = pl
+                if (pl.depth > req.depth) req.depth = pl.depth
+                val now = System.currentTimeMillis()
+                if (now - req.lastEmit >= 80) {
+                    req.lastEmit = now
+                    out = snapshot(req, false)
+                    cb = req.listener
+                }
             }
-            req?.listener?.invoke(info)
+            val o = out
+            if (o != null) cb?.invoke(o)
             return
         }
         if (line.startsWith("bestmove")) {
-            val parts = line.split(' ')
-            val best = parts.getOrNull(1)
+            val best = line.split(' ').getOrNull(1)
             var toRun: Request? = null
             var finalReq: Request? = null
-            var finalInfo: EngineInfo? = null
             synchronized(lock) {
                 searching = false
                 val next = pending
@@ -155,16 +153,14 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
                     toRun = next
                 } else {
                     finalReq = current
-                    val li = lastInfo
-                    if (best != null && best != "(none)" && best != "0000") {
-                        finalInfo = EngineInfo(li?.depth ?: 0, li?.scoreCp, li?.mate, best, li?.pv ?: listOf(best), true)
-                    }
                 }
                 toRun?.let { begin(it) }
             }
             val fr = finalReq
-            val fi = finalInfo
-            if (fr != null && fi != null) fr.listener(fi)
+            if (fr != null && best != null && best != "(none)" && best != "0000") {
+                if (fr.lines.isEmpty()) fr.lines[1] = PvLine(1, best, null, null, null, fr.depth, listOf(best))
+                fr.listener(snapshot(fr, true))
+            }
         }
     }
 
@@ -178,17 +174,21 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
     }
 
     companion object {
-        fun parseInfo(line: String): EngineInfo? {
+        /** Urai satu baris "info ... multipv k score ... wdl w d l ... pv ..."; null kalau bukan baris jalur utuh. */
+        fun parseInfo(line: String): PvLine? {
             val tok = line.split(' ').filter { it.isNotEmpty() }
             var depth = 0
+            var rank = 1
             var cp: Int? = null
             var mate: Int? = null
+            var wdl: IntArray? = null
             var pv: List<String> = emptyList()
             var i = 1
             var hasScore = false
             while (i < tok.size) {
                 when (tok[i]) {
                     "depth" -> { depth = tok.getOrNull(i + 1)?.toIntOrNull() ?: depth; i += 2 }
+                    "multipv" -> { rank = tok.getOrNull(i + 1)?.toIntOrNull() ?: rank; i += 2 }
                     "score" -> {
                         val kind = tok.getOrNull(i + 1)
                         val v = tok.getOrNull(i + 2)?.toIntOrNull()
@@ -196,12 +196,20 @@ class UciEngine(private val path: String, private val threads: Int = 2, private 
                         if (kind == "mate" && v != null) { mate = v; hasScore = true }
                         i += 3
                     }
+                    "lowerbound", "upperbound" -> return null
+                    "wdl" -> {
+                        val w = tok.getOrNull(i + 1)?.toIntOrNull()
+                        val d = tok.getOrNull(i + 2)?.toIntOrNull()
+                        val l = tok.getOrNull(i + 3)?.toIntOrNull()
+                        if (w != null && d != null && l != null) wdl = intArrayOf(w, d, l)
+                        i += 4
+                    }
                     "pv" -> { pv = tok.subList(i + 1, tok.size); i = tok.size }
                     else -> i++
                 }
             }
             if (!hasScore || pv.isEmpty()) return null
-            return EngineInfo(depth, cp, mate, pv[0], pv, false)
+            return PvLine(rank, pv[0], cp, mate, wdl, depth, pv.take(8))
         }
     }
 }

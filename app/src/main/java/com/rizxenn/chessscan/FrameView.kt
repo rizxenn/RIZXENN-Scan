@@ -32,8 +32,8 @@ class FrameView(context: Context) : View(context) {
     /** Kotak papan dalam koordinat view. */
     val rect = RectF()
 
-    var arrowFrom = -1
-    var arrowTo = -1
+    /** Sampai 3 panah: (dari, ke) indeks petak 0..63 di layar; urutan = peringkat. */
+    private var arrows: List<IntArray> = emptyList()
     var showArrow = true
     var suppressArrow = false
     var suppressAll = false
@@ -70,6 +70,11 @@ class FrameView(context: Context) : View(context) {
         color = Color.argb(225, 255, 170, 0); style = Paint.Style.FILL
     }
 
+    private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textAlign = Paint.Align.CENTER; isFakeBoldText = true
+    }
+
     private var drag = 0 // 0 tidak ada, 1 geser, 2 TL, 3 TR, 4 BL, 5 BR
     private var lastX = 0f
     private var lastY = 0f
@@ -97,11 +102,14 @@ class FrameView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun setArrow(from: Int, to: Int) {
-        arrowFrom = from
-        arrowTo = to
+    fun setArrows(list: List<IntArray>) {
+        arrows = list.filter { it.size == 2 && it[0] in 0..63 && it[1] in 0..63 }.take(3)
         invalidate()
     }
+
+    fun clearArrows() = setArrows(emptyList())
+
+    fun hasArrows() = arrows.isNotEmpty()
 
     override fun onDraw(canvas: Canvas) {
         if (suppressAll) return
@@ -132,31 +140,53 @@ class FrameView(context: Context) : View(context) {
             canvas.drawLine(rr, t, rr - len, t, bracketPaint); canvas.drawLine(rr, t, rr, t + len, bracketPaint)
             canvas.drawLine(l, b, l + len, b, bracketPaint); canvas.drawLine(l, b, l, b - len, bracketPaint)
             canvas.drawLine(rr, b, rr - len, b, bracketPaint); canvas.drawLine(rr, b, rr, b - len, bracketPaint)
-            if (showArrow && !suppressArrow && arrowFrom in 0..63 && arrowTo in 0..63) drawArrow(canvas)
+            if (showArrow && !suppressArrow) {
+                // gambar dari peringkat terendah dulu supaya yang terbaik ada di paling atas
+                for (i in arrows.indices.reversed()) drawArrow(canvas, arrows[i][0], arrows[i][1], i)
+            }
         }
     }
 
-    private fun drawArrow(canvas: Canvas) {
+    private fun drawArrow(canvas: Canvas, from: Int, to: Int, rank: Int) {
         val s = rect.width() / 8f
-        val x0 = rect.left + (arrowFrom % 8 + 0.5f) * s
-        val y0 = rect.top + (arrowFrom / 8 + 0.5f) * s
-        val x1 = rect.left + (arrowTo % 8 + 0.5f) * s
-        val y1 = rect.top + (arrowTo / 8 + 0.5f) * s
+        val col = Ui.rankColor(rank)
+        val alpha = if (rank == 0) 235 else 205
+        val c = Color.argb(alpha, Color.red(col), Color.green(col), Color.blue(col))
+        arrowPaint.color = c
+        arrowFill.color = c
+        // sedikit geser supaya panah yang berbagi petak asal tidak tumpang tindih penuh
+        val off = if (rank == 0) 0f else (if (rank == 1) -0.07f else 0.07f) * s
+        val x0 = rect.left + (from % 8 + 0.5f) * s
+        val y0 = rect.top + (from / 8 + 0.5f) * s
+        val x1 = rect.left + (to % 8 + 0.5f) * s
+        val y1 = rect.top + (to / 8 + 0.5f) * s
         val ang = atan2(y1 - y0, x1 - x0)
-        val head = 0.30f * s
-        val hw = 0.22f * s
-        val bx = x1 - head * cos(ang)
-        val by = y1 - head * sin(ang)
-        arrowPaint.strokeWidth = max(3f * d, 0.07f * s)
-        canvas.drawLine(x0, y0, bx, by, arrowPaint)
         val px = -sin(ang)
         val py = cos(ang)
+        val ax = x0 + px * off
+        val ay = y0 + py * off
+        val bx2 = x1 + px * off
+        val by2 = y1 + py * off
+        val thick = if (rank == 0) 0.085f else 0.058f
+        val head = (if (rank == 0) 0.34f else 0.28f) * s
+        val hw = (if (rank == 0) 0.30f else 0.24f) * s
+        val bx = bx2 - head * cos(ang)
+        val by = by2 - head * sin(ang)
+        arrowPaint.strokeWidth = max(2.5f * d, thick * s)
+        canvas.drawLine(ax, ay, bx, by, arrowPaint)
         val path = Path()
-        path.moveTo(x1, y1)
+        path.moveTo(bx2, by2)
         path.lineTo(bx + px * hw / 2f, by + py * hw / 2f)
         path.lineTo(bx - px * hw / 2f, by - py * hw / 2f)
         path.close()
         canvas.drawPath(path, arrowFill)
+        // lencana nomor di petak tujuan
+        val rr = 0.15f * s
+        val cx = bx2 - cos(ang) * 0.0f + px * 0f
+        badgeBg.color = Color.argb(240, Color.red(col), Color.green(col), Color.blue(col))
+        canvas.drawCircle(cx + 0.26f * s, by2 - 0.26f * s, rr, badgeBg)
+        badgeText.textSize = rr * 1.45f
+        canvas.drawText((rank + 1).toString(), cx + 0.26f * s, by2 - 0.26f * s + rr * 0.5f, badgeText)
     }
 
     private fun corners(): List<FloatArray> = listOf(
