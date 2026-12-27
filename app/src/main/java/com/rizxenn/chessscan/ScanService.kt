@@ -49,7 +49,7 @@ class ScanService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "rizxenn_scan"
         private const val SCAN_INTERVAL_MS = 200L
-        private const val HEARTBEAT_MS = 1200L
+        private const val HEARTBEAT_MS = 4000L
     }
 
     private lateinit var wm: WindowManager
@@ -563,7 +563,8 @@ class ScanService : Service() {
                 val masked = result.cells.copyOf()
                 var outside = false
                 for (i in 0 until 64) {
-                    if (covered[i]) masked[i] = st[i] else if (masked[i] != st[i]) outside = true
+                    // sel 'x' (mis. sorotan langkah terakhir) bukan bukti papan berubah
+                    if (covered[i]) masked[i] = st[i] else if (masked[i] != 'x' && masked[i] != st[i]) outside = true
                 }
                 val now = System.currentTimeMillis()
                 if (outside || now - lastClean > HEARTBEAT_MS) needClean = true
@@ -576,11 +577,14 @@ class ScanService : Service() {
         if ((needClean || result.unknown > 0) && fv.showArrow && fv.hasArrows()) {
             val c0 = cap.frameCounter
             main.post { fv.suppressArrow = true; fv.invalidate() }
-            cap.waitForFrameAfter(c0, 400)
-            try { Thread.sleep(40) } catch (_: InterruptedException) {}
-            reg = grabAround(cap, base) ?: reg
-            result = readRegion(prof, reg, base, true)
-            main.post { fv.suppressArrow = false; fv.invalidate() }
+            try {
+                cap.waitForFrameAfter(c0, 400)
+                try { Thread.sleep(40) } catch (_: InterruptedException) {}
+                reg = grabAround(cap, base) ?: reg
+                result = readRegion(prof, reg, base, true)
+            } finally {
+                main.post { fv.suppressArrow = false; fv.invalidate() }
+            }
         }
 
         when (val f = tracker.feed(result.cells)) {
@@ -597,7 +601,19 @@ class ScanService : Service() {
                 main.post { fv.borderColor = Color.rgb(230, 70, 70); panel?.setDot(Ui.RED) }
                 if (unreadable % 6 == 5) refit(reg, base)
             }
-            is Feed.Unstable -> {}
+            is Feed.Unstable -> {
+                // papan terdeteksi berubah: panah lama sudah basi. Bersihkan sekarang agar scan
+                // berikutnya tidak ter-mask panah sendiri (kalau tidak, bacaan ter-mask = papan
+                // lama menghapus pending Tracker dan posisi baru tidak pernah diterima).
+                // Analisis lama dibatalkan agar tidak menggambar ulang panah basi; kalau ternyata
+                // papan kembali ke posisi stabil, NoChange menganalisis ulang (refreshPending).
+                if (fv.hasArrows() || currentPos != null) {
+                    currentPos = null
+                    refreshPending = true
+                    router?.cancel()
+                    main.post { fv.clearArrows(); panel?.clearLines(); panel?.setSummary("Membaca papan…") }
+                }
+            }
             is Feed.NoChange -> {
                 unreadable = 0
                 if (refreshPending) {
