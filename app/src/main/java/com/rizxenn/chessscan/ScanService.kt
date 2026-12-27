@@ -79,6 +79,7 @@ class ScanService : Service() {
 
     @Volatile private var scanning = false
     @Volatile private var busy = false
+    @Volatile private var calibrating = false
     private var baseBox: FloatArray? = null   // kotak papan di koordinat layar
     private var fineBox: FloatArray? = null   // hasil penyelarasan halus terakhir
     private var scanCount = 0
@@ -281,11 +282,15 @@ class ScanService : Service() {
             saveSettings(); refreshLabels()
         }
         pv.onProfile = {
-            profileSlot = profileSlot % 3 + 1
-            profile = loadProfile(profileSlot)
-            tracker.reset()
-            saveSettings(); refreshLabels()
-            setStatus(if (profile == null) "Profil $profileSlot kosong. Kalibrasi di posisi awal." else "Profil $profileSlot dimuat.")
+            if (calibrating) {
+                setStatus("Tunggu kalibrasi selesai.")
+            } else {
+                profileSlot = profileSlot % 3 + 1
+                profile = loadProfile(profileSlot)
+                tracker.reset()
+                saveSettings(); refreshLabels()
+                setStatus(if (profile == null) "Profil $profileSlot kosong. Kalibrasi di posisi awal." else "Profil $profileSlot dimuat.")
+            }
         }
         fv.showArrow = showArrow
         loadBox()?.let { b -> fv.post { fv.setScreenRect(b[0], b[1], b[2], b[3]) } }
@@ -420,8 +425,13 @@ class ScanService : Service() {
         val fv = frame ?: return
         val pv = panel ?: return
         val cap = ensureCapture() ?: return
-        if (busy) { setStatus("Sedang sibuk, coba lagi."); return }
-        busy = true
+        // Jangan tolak hanya karena scanning jalan: busy dipakai scanRunnable tiap
+        // 200ms, jadi menekan KALIBRASI saat ON hampir selalu kena. Hentikan
+        // scanning, lalu antre kalibrasi di workerHandler yang sama — tugas ini
+        // jalan setelah scan yang sedang berjalan selesai, bukan ditolak.
+        if (calibrating) { setStatus("Kalibrasi sedang jalan…"); return }
+        calibrating = true
+        if (scanning) stopScanning()
         val rect = fv.screenRect()
         val rough = floatArrayOf(rect.left, rect.top, rect.right, rect.bottom)
         setStatus("Kalibrasi… jangan sentuh layar")
@@ -429,7 +439,8 @@ class ScanService : Service() {
         fv.invalidate()
         pv.alpha = 0f
         val c0 = cap.frameCounter
-        workerHandler?.post {
+        val posted = workerHandler?.post {
+            busy = true
             try {
                 cap.waitForFrameAfter(c0, 600)
                 try { Thread.sleep(60) } catch (_: InterruptedException) {}
@@ -483,8 +494,14 @@ class ScanService : Service() {
                 setStatus("Kalibrasi error: ${e.message}")
             } finally {
                 busy = false
+                calibrating = false
                 main.post { fv.suppressAll = false; fv.invalidate(); pv.alpha = 1f }
             }
+        } ?: false
+        if (!posted) {
+            calibrating = false
+            fv.suppressAll = false; fv.invalidate(); pv.alpha = 1f
+            setStatus("Kalibrasi gagal dimulai. Coba lagi.")
         }
     }
 
@@ -492,6 +509,7 @@ class ScanService : Service() {
 
     private fun startScanning() {
         val fv = frame ?: return
+        if (calibrating) { setStatus("Tunggu kalibrasi selesai, lalu tekan ON."); return }
         if (profile == null) {
             setStatus("Profil kosong. Buka papan di posisi awal lalu tekan KALIBRASI.")
             return
