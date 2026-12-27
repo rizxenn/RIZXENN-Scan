@@ -49,6 +49,7 @@ class ScanService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "rizxenn_scan"
         private const val SCAN_INTERVAL_MS = 200L
+        private const val HEARTBEAT_MS = 1200L
     }
 
     private lateinit var wm: WindowManager
@@ -67,6 +68,8 @@ class ScanService : Service() {
     private var router: AnalysisRouter? = null
     private var sched: ScheduledExecutorService? = null
     @Volatile private var currentPos: Position? = null
+    @Volatile private var lastClean = 0L
+    @Volatile private var refreshPending = false
     private val tracker = Tracker()
     private var profile: Profile? = null
     private var profileSlot = 1
@@ -550,8 +553,27 @@ class ScanService : Service() {
         var result = readRegion(prof, reg, base, fineBox == null || scanCount % 8 == 0)
         if (result.unknown > 0) result = readRegion(prof, reg, base, true)
 
+        // Petak yang tertutup panah kita sendiri tidak dibaca: dianggap sama seperti papan stabil.
+        // Kalau petak lain berubah (atau sudah lama tidak dicek), sembunyikan panah sebentar dan baca ulang yang bersih.
+        var needClean = false
+        if (fv.showArrow && fv.hasArrows()) {
+            val st = tracker.stableScreen()
+            if (st != null) {
+                val covered = fv.coveredCells()
+                val masked = result.cells.copyOf()
+                var outside = false
+                for (i in 0 until 64) {
+                    if (covered[i]) masked[i] = st[i] else if (masked[i] != st[i]) outside = true
+                }
+                val now = System.currentTimeMillis()
+                if (outside || now - lastClean > HEARTBEAT_MS) needClean = true
+                else result = Reading(masked, 0)
+            }
+        }
+        if (needClean) lastClean = System.currentTimeMillis()
+
         // panah kita sendiri bisa menutupi bidak: sembunyikan sebentar lalu baca ulang
-        if (result.unknown > 0 && fv.showArrow && fv.hasArrows()) {
+        if ((needClean || result.unknown > 0) && fv.showArrow && fv.hasArrows()) {
             val c0 = cap.frameCounter
             main.post { fv.suppressArrow = true; fv.invalidate() }
             cap.waitForFrameAfter(c0, 400)
@@ -564,6 +586,13 @@ class ScanService : Service() {
         when (val f = tracker.feed(result.cells)) {
             is Feed.Unreadable -> {
                 unreadable++
+                if (unreadable == 2) {
+                    // papan sedang berubah tapi belum terbaca: panah lama sudah tidak berlaku
+                    currentPos = null
+                    refreshPending = true
+                    router?.cancel()
+                    main.post { fv.clearArrows(); panel?.clearLines(); panel?.setSummary("Membaca papan…") }
+                }
                 if (unreadable == 3) setStatus("Papan tidak terbaca. Cek kotak (ATUR) atau kalibrasi ulang.")
                 main.post { fv.borderColor = Color.rgb(230, 70, 70); panel?.setDot(Ui.RED) }
                 if (unreadable % 6 == 5) refit(reg, base)
@@ -571,6 +600,10 @@ class ScanService : Service() {
             is Feed.Unstable -> {}
             is Feed.NoChange -> {
                 unreadable = 0
+                if (refreshPending) {
+                    refreshPending = false
+                    tracker.current()?.let { onPosition(it) }
+                }
                 main.post { fv.borderColor = Color.rgb(60, 210, 120); panel?.setDot(Ui.GREEN) }
             }
             is Feed.Changed -> {
@@ -612,6 +645,7 @@ class ScanService : Service() {
     // ------------------------------------------------------------------ analisis
 
     private fun onPosition(pos: Position) {
+        refreshPending = false
         currentPos = null
         main.post { frame?.clearArrows(); panel?.clearLines() }
         val r = router
@@ -629,7 +663,7 @@ class ScanService : Service() {
         r.analyse(pos.fen, Config.TIME_MS[strengthIdx], 3)
     }
 
-    /** "e2e4" -> "e2 → e4"; rokade dan promosi diberi bentuk yang mudah dibaca. */
+    /** "e2e4" -> "e2-e4" (atau "e2xe4" kalau menangkap); rokade dan promosi diberi bentuk yang mudah dibaca. */
     private fun fmtMove(pos: Position, uci: String): String {
         if (uci.length < 4) return uci
         val from = uci.substring(0, 2)
@@ -641,7 +675,8 @@ class ScanService : Service() {
             if (from == "e1" && to == "c1" || from == "e8" && to == "c8") return "O-O-O"
         }
         val promo = if (uci.length > 4) " =" + uci[4].uppercaseChar() else ""
-        return "$from → $to$promo"
+        val cap = fi in 0..63 && Tracker.parseSquare(to) in 0..63 && pos.board[Tracker.parseSquare(to)] != ' '
+        return "$from${if (cap) "x" else "-"}$to$promo"
     }
 
     private fun onAnalysis(a: Analysis) {

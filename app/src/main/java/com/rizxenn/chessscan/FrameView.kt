@@ -111,6 +111,34 @@ class FrameView(context: Context) : View(context) {
 
     fun hasArrows() = arrows.isNotEmpty()
 
+    /** Petak layar (baris*8+kolom) yang tertutup panah/lencana kita sendiri; bacaannya tidak boleh dipercaya. */
+    fun coveredCells(): BooleanArray {
+        val out = BooleanArray(64)
+        for (a in arrows) {
+            val x0 = a[0] % 8 + 0.5f
+            val y0 = a[0] / 8 + 0.5f
+            val x1 = a[1] % 8 + 0.5f
+            val y1 = a[1] / 8 + 0.5f
+            val len = kotlin.math.hypot(x1 - x0, y1 - y0).coerceAtLeast(0.01f)
+            val px = -(y1 - y0) / len
+            val py = (x1 - x0) / len
+            val n = (len / 0.15f).toInt() + 1
+            for (i in 0..n) {
+                val t = i.toFloat() / n
+                for (o in floatArrayOf(-0.22f, 0f, 0.22f)) {
+                    val cx = x0 + (x1 - x0) * t + px * o
+                    val cy = y0 + (y1 - y0) * t + py * o
+                    val c = cx.toInt()
+                    val r = cy.toInt()
+                    if (c in 0..7 && r in 0..7) out[r * 8 + c] = true
+                }
+            }
+            out[a[0]] = true
+            out[a[1]] = true
+        }
+        return out
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (suppressAll) return
         val r = rect

@@ -66,6 +66,14 @@ class Tracker {
 
     fun current(): Position? = last
 
+    /** Papan stabil terakhir dalam urutan sel layar (baris*8+kolom), atau null kalau belum ada. */
+    fun stableScreen(): CharArray? {
+        val st = stable ?: return null
+        val out = CharArray(64)
+        for (sq in 0 until 64) out[canonToScreen(sq, flipped)] = st[sq]
+        return out
+    }
+
     fun feed(screen: CharArray): Feed {
         if (screen.count { it == 'x' } > 4) return Feed.Unreadable
         if (!orientationKnown) {
